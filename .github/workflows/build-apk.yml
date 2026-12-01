@@ -23,7 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, pathlib, stat, zipfile
+          import os, pathlib, stat, zipfile, subprocess
           repo=pathlib.Path(os.environ['GITHUB_WORKSPACE']).resolve()
           output=pathlib.Path(os.environ['GITHUB_OUTPUT'])
           def android_project(p):
@@ -49,6 +49,10 @@ jobs:
               project=repo/'SRVideoPlayerPro'
           else:
               raise SystemExit('Upload SRVideoPlayerPro_GitHub.zip into repo root, or unpack the Android project.')
+          patch=repo/'SRVideoPlayerPro_Patches'/'video-player-update.patch'
+          if patch.is_file():
+              subprocess.run(['patch','-p1','--forward','-i',str(patch)],cwd=project,check=True)
+              print('Applied source patch:',patch)
           print('Project:',project)
           with output.open('a') as f: f.write(f'project={project}\n')
           PY
@@ -103,6 +107,11 @@ jobs:
           grep -q 'VideoFreshnessStore' "$src/VideoLibraryActivity.java"
           grep -q 'VideoResumeStore' "$src/VideoLibraryActivity.java"
           grep -q 'VideoPlaybackService' "$src/VideoPlayerActivity.java"
+          grep -q 'createDeleteRequest' "$src/VideoLibraryActivity.java"
+          grep -q 'Permanently delete from phone' "$src/VideoLibraryActivity.java"
+          grep -q 'REQUEST_DELETE_VIDEO' "$src/VideoLibraryActivity.java"
+          grep -q 'getInsetsIgnoringVisibility' "$src/VideoPlayerActivity.java"
+          grep -q 'keepPlayerLayoutStableAcrossSystemBarGestures' "$src/VideoPlayerActivity.java"
           grep -q 'ExternalVideoIntent.uriFrom' "$src/VideoPlayerActivity.java"
           grep -q 'media3-exoplayer-rtsp' app/build.gradle
           # Open folders directly instead of the legacy branding landing page.
