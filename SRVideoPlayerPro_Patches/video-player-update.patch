@@ -1,0 +1,198 @@
+--- a/app/src/main/java/com/srcreationfarm/videoplayer/VideoLibraryActivity.java
++++ b/app/src/main/java/com/srcreationfarm/videoplayer/VideoLibraryActivity.java
+@@ -3,8 +3,10 @@
+ import android.Manifest;
+ import android.app.Activity;
+ import android.app.AlertDialog;
++import android.app.RecoverableSecurityException;
+ import android.content.ContentUris;
+ import android.content.Intent;
++import android.content.IntentSender;
+ import android.content.pm.PackageManager;
+ import android.database.Cursor;
+ import android.database.ContentObserver;
+@@ -53,6 +55,8 @@
+ /** Phone video library. MediaStore indexes local, shared-storage videos with user consent. */
+ public class VideoLibraryActivity extends Activity {
+     private static final int REQUEST_VIDEO_ACCESS = 5071;
++    private static final int REQUEST_DELETE_VIDEO = 5072;
++    private String pendingDeleteUri;
+     private final ExecutorService loader = Executors.newSingleThreadExecutor();
+     private final Handler main = new Handler(Looper.getMainLooper());
+     private final List<VideoRow> allVideos = new ArrayList<>();
+@@ -487,20 +491,101 @@
+ 
+     private void showVideoOptions(VideoRow video) {
+         long saved = VideoResumeStore.get(this, video.uri.toString());
+-        String[] options = {"▶ Continue playback", "↺ Start from beginning", "ℹ Video details"};
++        String[] options = {"▶ Continue playback", "↺ Start from beginning",
++                "ℹ Video details", "🗑 Permanently delete from phone"};
+         new AlertDialog.Builder(this)
+                 .setTitle(video.title)
+                 .setItems(options, (dialog, which) -> {
+                     if (which == 0) openVideo(video, false);
+                     else if (which == 1) openVideo(video, true);
+-                    else new AlertDialog.Builder(this)
++                    else if (which == 2) new AlertDialog.Builder(this)
+                             .setTitle(video.title)
+                             .setMessage("Folder: " + VideoFolderLogic.displayName(video.folder)
+                                     + "\nDuration: " + time(video.duration)
+                                     + "\nLast position: " + (VideoResumeLogic.shouldResume(saved, video.duration)
+                                         ? time(saved) : "Not in progress"))
+                             .setPositiveButton("OK", null).show();
++                    else confirmPermanentDelete(video);
+                 }).show();
++    }
++
++    private void confirmPermanentDelete(VideoRow video) {
++        new AlertDialog.Builder(this)
++                .setTitle("Delete video permanently?")
++                .setMessage("\"" + video.title + "\" will be deleted from the phone's storage, "
++                        + "not just removed from this list. Android may ask you to confirm.")
++                .setNegativeButton("Cancel", null)
++                .setPositiveButton("Delete", (dialog, which) -> deleteVideoPermanently(video))
++                .show();
++    }
++
++    @android.annotation.SuppressLint("NewApi")
++    private void deleteVideoPermanently(VideoRow video) {
++        pendingDeleteUri = video.uri.toString();
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++                android.app.PendingIntent request = MediaStore.createDeleteRequest(
++                        getContentResolver(), Collections.singletonList(video.uri));
++                startIntentSenderForResult(request.getIntentSender(), REQUEST_DELETE_VIDEO,
++                        null, 0, 0, 0);
++                return;
++            }
++            int deleted = getContentResolver().delete(video.uri, null, null);
++            if (deleted > 0) finishVideoDeletion(video.uri.toString());
++            else Toast.makeText(this, "ভিডিওটি মুছে ফেলা যায়নি। ফাইলটি হয়তো আর নেই।",
++                    Toast.LENGTH_LONG).show();
++        } catch (RecoverableSecurityException recoverable) {
++            try {
++                startIntentSenderForResult(recoverable.getUserAction().getActionIntent().getIntentSender(),
++                        REQUEST_DELETE_VIDEO, null, 0, 0, 0);
++            } catch (IntentSender.SendIntentException error) {
++                pendingDeleteUri = null;
++                Toast.makeText(this, "Delete confirmation could not be opened.",
++                        Toast.LENGTH_LONG).show();
++            }
++        } catch (SecurityException | IllegalArgumentException error) {
++            pendingDeleteUri = null;
++            Toast.makeText(this, "Android denied permanent deletion. Check file access permission.",
++                    Toast.LENGTH_LONG).show();
++        } catch (IntentSender.SendIntentException error) {
++            pendingDeleteUri = null;
++            Toast.makeText(this, "Delete confirmation could not be opened.",
++                    Toast.LENGTH_LONG).show();
++        }
++    }
++
++    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
++        super.onActivityResult(requestCode, resultCode, data);
++        if (requestCode != REQUEST_DELETE_VIDEO) return;
++        String uri = pendingDeleteUri;
++        pendingDeleteUri = null;
++        if (resultCode == RESULT_OK && uri != null) {
++            finishVideoDeletion(uri);
++        } else {
++            Toast.makeText(this, "ভিডিও ডিলিট করা হয়নি।", Toast.LENGTH_SHORT).show();
++            reloadVideos();
++        }
++    }
++
++    private void finishVideoDeletion(String uri) {
++        VideoResumeStore.remove(this, uri);
++        VideoFreshnessStore.remove(this, uri);
++        SharedPreferences prefs = getSharedPreferences("sr_video_player", MODE_PRIVATE);
++        Set<String> history = new java.util.HashSet<>(
++                prefs.getStringSet("history", Collections.emptySet()));
++        Set<String> favorites = new java.util.HashSet<>(
++                prefs.getStringSet("favorites", Collections.emptySet()));
++        history.remove(uri);
++        favorites.remove(uri);
++        SharedPreferences.Editor edits = prefs.edit()
++                .putStringSet("history", history).putStringSet("favorites", favorites);
++        if (uri.equals(prefs.getString("last_uri", null))) {
++            edits.remove("last_uri").remove("last_title").remove("last_position");
++        }
++        edits.apply();
++        Toast.makeText(this, "ভিডিওটি ফোনের স্টোরেজ থেকে স্থায়ীভাবে মুছে ফেলা হয়েছে।",
++                Toast.LENGTH_LONG).show();
++        reloadVideos();
+     }
+ 
+     private void reloadOrRequest() {
+--- a/app/src/main/java/com/srcreationfarm/videoplayer/VideoPlayerActivity.java
++++ b/app/src/main/java/com/srcreationfarm/videoplayer/VideoPlayerActivity.java
+@@ -44,6 +44,7 @@
+ 
+ import androidx.core.content.ContextCompat;
+ import androidx.core.view.WindowCompat;
++import androidx.core.view.ViewCompat;
+ import androidx.core.view.WindowInsetsCompat;
+ import androidx.core.view.WindowInsetsControllerCompat;
+ import androidx.media3.common.C;
+@@ -256,6 +256,7 @@
+         getWindow().setStatusBarColor(Color.BLACK);
+         getWindow().setNavigationBarColor(Color.BLACK);
+         buildInterface();
++        keepPlayerLayoutStableAcrossSystemBarGestures();
+         setupGestures();
+         // On Android 13+, handle predictive system back the same way as the
+         // visible Back button: stop the session unless audio mode was chosen.
+@@ -1836,6 +1837,23 @@
+         updateControlVisibility();
+     }
+ 
++    /**
++     * Keep the player content frame at a fixed size when Android temporarily reveals
++     * the gesture/navigation bars. Using visibility-dependent insets makes the video
++     * and controls jump or resize during an edge swipe on some portrait devices.
++     */
++    private void keepPlayerLayoutStableAcrossSystemBarGestures() {
++        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
++        if (rootPage == null) return;
++        ViewCompat.setOnApplyWindowInsetsListener(rootPage, (view, insets) -> {
++            androidx.core.graphics.Insets stable = insets.getInsetsIgnoringVisibility(
++                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
++            view.setPadding(stable.left, stable.top, stable.right, stable.bottom);
++            return insets;
++        });
++        ViewCompat.requestApplyInsets(rootPage);
++    }
++
+     private void applyImmersiveSystemBars() {
+         if (!fullScreen || inPictureInPicture || rootPage == null) return;
+         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(getWindow(), rootPage);
+--- a/app/src/main/java/com/srcreationfarm/videoplayer/VideoResumeStore.java
++++ b/app/src/main/java/com/srcreationfarm/videoplayer/VideoResumeStore.java
+@@ -15,6 +15,12 @@
+         return Math.max(0L, prefs.getLong(VideoResumeLogic.keyForUri(uri), 0L));
+     }
+ 
++    static void remove(Context context, String uri) {
++        if (uri == null || uri.isEmpty()) return;
++        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit()
++                .remove(VideoResumeLogic.keyForUri(uri)).apply();
++    }
++
+     static void put(Context context, String uri, long positionMs, long durationMs, boolean ended) {
+         if (uri == null || uri.isEmpty()) return;
+         long saved = VideoResumeLogic.positionToSave(positionMs, durationMs, ended);
+--- a/app/src/main/java/com/srcreationfarm/videoplayer/VideoFreshnessStore.java
++++ b/app/src/main/java/com/srcreationfarm/videoplayer/VideoFreshnessStore.java
+@@ -39,6 +39,13 @@
+                 && !prefs.getBoolean("watched." + id, false);
+     }
+ 
++    static void remove(Context context, String uri) {
++        if (uri == null || uri.isEmpty()) return;
++        String id = key(uri);
++        context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).edit()
++                .remove("known." + id).remove("watched." + id).remove("new." + id).apply();
++    }
++
+     /** Invoked only when playback actually begins, not when a file is tapped. */
+     static void markViewed(Context context, String uri) {
